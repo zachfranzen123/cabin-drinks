@@ -1,6 +1,5 @@
 (()=>{
-  const VERSION="20";
-  const OFFLINE_FILES=["./app.html","./app.js","./style.css","./multi-order.css","./help.css","./v7.css","./v8.css","./delivery-details.css","./v10.css","./food.css","./usability.css","./v13.css","./install.css","./manifest.json","./app-icon.svg"];
+  const VERSION="20.1";
   const isStandalone=window.matchMedia("(display-mode: standalone)").matches||navigator.standalone===true;
   const isAppPage=Boolean(document.querySelector("#appOfflineStatus"));
   const isIOS=/iPad|iPhone|iPod/.test(navigator.userAgent)||(navigator.platform==="MacIntel"&&navigator.maxTouchPoints>1);
@@ -8,12 +7,18 @@
   const isSafari=/Safari/i.test(navigator.userAgent)&&!/CriOS|FxiOS|EdgiOS|OPiOS/i.test(navigator.userAgent);
   const isEmbedded=/FBAN|FBAV|Instagram|Line|WhatsApp/i.test(navigator.userAgent);
   let deferredPrompt=null;
-  let refreshing=false;
+
   let installStarted=false;
   let statusTimer=null;
 
   const statusNodes=[document.querySelector("#offlineStatus"),document.querySelector("#installReadiness"),document.querySelector("#appOfflineStatus")].filter(Boolean);
-  statusNodes.forEach(node=>node.hidden=node.id!=="appOfflineStatus");
+  statusNodes.forEach(node=>{
+    node.hidden=true;
+    // Older Home Screen installs can still serve the fixed-position stylesheet.
+    if(node.id==="appOfflineStatus"){
+      Object.assign(node.style,{position:"static",transform:"none",margin:"12px auto calc(16px + env(safe-area-inset-bottom))"});
+    }
+  });
 
   const setStatus=(state,message,{temporary=false,force=false}={})=>{
     clearTimeout(statusTimer);
@@ -31,59 +36,51 @@
     }
   };
 
-  const confirmOfflineReady=async({showResult=false,attempt=0}={})=>{
-    if(!isStandalone&&!isAppPage){
-      if(showResult)setStatus("working","Install, then launch once while online",{force:true});
-      return false;
-    }
-    if(!("serviceWorker" in navigator)||!("caches" in window)){
-      setStatus("error","Offline use is not supported in this browser",{force:true});
-      return false;
-    }
+  let checkId=0;
+  const checkOffline=async()=>{
+    if(!isStandalone&&!isAppPage)return;
+    const id=++checkId;
+    const channel=new MessageChannel();
+    let timer;
     try{
-      await navigator.serviceWorker.ready;
-      const cachedFiles=await Promise.all(OFFLINE_FILES.map(path=>caches.match(new URL(path,location.href).href)));
-      const ready=cachedFiles.every(Boolean);
-      if(ready){
-        setStatus("ready",`Offline Ready · Version ${VERSION}`,{temporary:true,force:true});
-        return true;
-      }
-      setStatus("working","Finishing offline setup…",{force:true});
-      if(attempt>=12){
-        setStatus("error","Offline setup needs a refresh — stay online and reload",{force:true});
-        return false;
-      }
-      setTimeout(()=>confirmOfflineReady({showResult:true,attempt:attempt+1}),1200);
-      return false;
+      const result=new Promise(resolve=>{
+        channel.port1.onmessage=event=>resolve(event.data===true);
+        timer=setTimeout(()=>resolve(false),15000);
+      });
+      const request=navigator.serviceWorker.ready.then(reg=>{
+        reg.active.postMessage("check-cabin-offline",[channel.port2]);
+        return result;
+      });
+      const ready=await Promise.race([request,result]);
+      if(id!==checkId)return;
+      if(ready)setStatus("ready",`Offline Ready · Version ${VERSION}`,{temporary:true,force:true});
+      else setStatus("error","Offline launch unconfirmed. Keep the app open and reconnect when possible.",{force:true});
     }catch{
-      setStatus("error","Connect once to finish offline setup",{force:true});
-      return false;
+      if(id===checkId)setStatus("error","Couldn’t verify offline access. Keep the app open until you reconnect.",{force:true});
+    }finally{
+      clearTimeout(timer);
+      channel.port1.close();
     }
-  };
-
-  const showUpdated=()=>{
-    const toast=document.querySelector("#updateToast");
-    if(!toast)return;
-    toast.hidden=false;
-    setTimeout(()=>{toast.hidden=true},4500);
   };
 
   if("serviceWorker" in navigator){
-    navigator.serviceWorker.addEventListener("controllerchange",()=>{if(refreshing)return;refreshing=true;sessionStorage.setItem("cabinDrinksUpdated",VERSION);showUpdated();confirmOfflineReady({showResult:true});});
-    window.addEventListener("load",async()=>{
+    const service=navigator.serviceWorker;
+    service.addEventListener("controllerchange",checkOffline);
+    const check=async()=>{
       try{
-        const registration=await navigator.serviceWorker.register("./sw.js",{updateViaCache:"none"});
-        await registration.update().catch(()=>{});
-        confirmOfflineReady({showResult:isStandalone||isAppPage});
+        const reg=await service.register("./sw.js",{updateViaCache:"none"});
+        reg.update().catch(()=>{});
       }catch{
-        if(isStandalone||isAppPage)setStatus("error","Connect once to finish offline setup",{force:true});
+        // An existing worker can still have a complete cache while offline.
       }
-      if(sessionStorage.getItem("cabinDrinksUpdated")===VERSION){sessionStorage.removeItem("cabinDrinksUpdated");showUpdated()}
-    });
-    const check=()=>navigator.serviceWorker.getRegistration().then(reg=>reg?.update()).catch(()=>{});
+      checkOffline();
+    };
+    window.addEventListener("load",check);
     window.addEventListener("online",check);
     document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible")check()});
     setInterval(check,30*60*1000);
+  }else if(isAppPage){
+    setStatus("error","Offline use is unavailable in this browser.",{force:true});
   }
 
   window.addEventListener("beforeinstallprompt",event=>{event.preventDefault();deferredPrompt=event});
